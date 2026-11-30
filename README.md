@@ -6,6 +6,8 @@ A drop-in task runner and environment manager for Foundry projects. Add it as a 
 
 ## Install
 
+Requires [`just`](https://github.com/casey/just) 1.29 or later.
+
 ```sh
 git submodule add https://github.com/aragon/just-foundry.git lib/just-foundry
 ```
@@ -75,6 +77,9 @@ Available recipes:
     [script-base]
     run script *args                        # Broadcast a forge script (logged; name derived from contract/file)
     dry-run script                          # Simulate running a forge script (no broadcast)
+    deployed-address contract script="" zk_contract="" # Print the latest deployment of a contract on the active network
+    each-network recipe *args               # Run a recipe on every network, one log per network
+    send-tx-batch folder max_age="1440" event="" # Send each <folder>/<network>.json on its network after confirmation; files older than max_age minutes (default 24h) are refused
 
     [test]
     test *args                              # Run all unit tests
@@ -84,6 +89,7 @@ Available recipes:
     [helpers]
     env                                     # Show current environment (resolved values + sources)
     ipfs-pin file                           # Pin a file to IPFS via Pinata (requires PINATA_JWT in vars or .env)
+    fund percent *addresses                 # Send a percent (e.g. 4%, 0.5%) of the deployer's balance to addresses, split equally; asks before each transfer
     balance                                 # Show current wallet balance
 
     [develop]
@@ -92,7 +98,7 @@ Available recipes:
     anvil                                   # Start a forked EVM (set FORK_BLOCK_NUMBER in .env to pin a block)
 
     [verification]
-    verify type="" script=""                # Verify all contracts from the latest broadcast (defaults to DEPLOY_SCRIPT)
+    verify type="" script=""                # Verify the latest deployment of each contract in the latest broadcast (defaults to DEPLOY_SCRIPT)
     flatten target=""                       # Flatten every concrete src/ contract (or one) + auto-detect constructor args from broadcast/
 ```
 
@@ -130,7 +136,7 @@ The following are **not** in the network config — supply them in your local `.
 | `DEPLOYER_KEY` | Deployer wallet private key |
 | `ETHERSCAN_API_KEY` | Required when `VERIFIER=etherscan` |
 | `PINATA_JWT` | Required for `just ipfs-pin` |
-| `REFUND_ADDRESS` | Destination for `just refund` |
+| `REFUND_ADDRESS` | Destination for `just refund` (`just fund 100%` to it) |
 | `FORK_BLOCK_NUMBER` | Pin fork tests to a specific block (optional) |
 
 ---
@@ -243,6 +249,60 @@ The all-contracts mode walks `src/**/*.sol`, cross-references each source file a
 Both paths quietly skip when nothing matches (contract wasn't deployed on the active network, or was deployed by some other broker not visible to your broadcast). Flattening is the primary deliverable; args are a bonus when the deployment record is there.
 
 **When to reach for it.** Whenever Etherscan, Blockscout or similar block verification, you can use the flattened artifacts to deploy via their web UI's.
+
+### Deployed addresses
+
+`just deployed-address <Contract> [script] [zk_contract]` prints the address of the latest deployment of `<Contract>` in the active network's broadcast of `script` (default `DEPLOY_SCRIPT`), to feed into the next step of a release:
+
+```bash
+SETUP=$(just deployed-address MyPluginSetup)                 # exactly one line, or an error
+just deployed-address MyPluginSetup "" MyPluginSetupZkSync   # with its own zkSync variant
+```
+
+- **zkSync:** build with forge-zksync first; the name comes from the `zkout/` artifact.
+- **It fails** instead of guessing: no broadcast or no match, a latest deployment that reverted or wasn't mined, or a broadcast for another chain.
+
+### Run a recipe on every network
+
+`just each-network <recipe> [args]` runs `just <recipe> [args]` on each network in turn, each in its own process, and restores the active network at the end. It prints one `ok` / `FAILED` line per network, logs to `logs/<recipe>-<network>-<timestamp>.log`, and exits non-zero if any network failed.
+
+```bash
+just each-network predeploy
+```
+
+### Send a transaction file on each network
+
+`just send-tx-batch <folder> [max_age] [event]` sends `<folder>/<network>.json` on each network (`<network>` as in `networks/*.env`), after you confirm each one. It signs with `TX_SIGNER` (cast wallet flags, `--ledger` by default) and refuses files older than `max_age` minutes (default 1440: 24 hours). With `event`, it records the proposal ID from that event.
+
+```json
+{"chainId": 137, "to": "0x…", "data": "0x…"}
+```
+
+```bash
+just send-tx-batch upgrades/v1.5                                    # files up to 24 hours old
+just send-tx-batch upgrades/v1.5 1440 "ProposalCreated(uint256,address,uint64,uint64,bytes,(address,uint256,bytes)[],uint256)"  # and record the proposal ID
+```
+
+- **Sent:** `<network>.sent` is written and the `.json` removed. A network with a `.sent` file is skipped.
+- **Skipped:** you answered no. The `.json` is kept.
+- **Failed** (the run exits non-zero and lists them): the file is too old (generate it again), the RPC serves another chain, or the transaction reverted (run again). When `event` is given but the target didn't emit it, the network is recorded as sent yet reported failed: check on an explorer what the transaction did.
+- **Pending (unknown):** `<network>.pending` holds a transaction whose outcome isn't known yet. Run again: it is resolved before anything new is signed. Before deleting `<network>.pending` (when the tool can't find the transaction, or the `.json` changed since it was signed), **check on an explorer that the transaction is absent**, then run again. Otherwise it could be sent twice.
+- **Stuck with a fee too low:** send a 0-value transfer to yourself at the pending nonce (`<nonce>` and `<from>` are in `.pending`) with fees at least 10% higher, using the flags from `just resolve-gas-params`: `cast send $TX_SIGNER <flags, higher --gas-price/--priority-gas-price> --nonce <nonce> --value 0 <from> --rpc-url <rpc>`. Then follow the explorer step above. If it fails with `nonce too low`, the original was mined: keep `.pending` and run again. On zkSync, wait for it to be mined or dropped instead.
+
+Use a new `<folder>` for each release, answer each network yourself (never pipe `yes`), and share `.sent` files before a second signer sends the same files.
+
+### Fund addresses from the deployer
+
+`just fund <percent> <address>...` sends that percent of the deployer's balance, less the gas, split equally among the addresses. It shows a summary first, then asks before each transfer.
+
+```bash
+just fund 10% 0xSigner1… 0xSigner2… 0xSigner3…
+```
+
+- `ok`: funded. `skipped`: you answered no. `FAILED`: not funded (the line says why): retry it as below.
+- `UNKNOWN`: the transfer may still land. Check the address on an explorer before running again.
+- **Retry:** running it again pays every address again, so retry only the `FAILED` and `skipped` ones: `just fund <percent> <addresses…>`. The share is worked out again from what is left: check the summary.
+- **Refund:** `just refund` sends everything but the gas to `REFUND_ADDRESS`. On Citrea, use `just fund 99% $REFUND_ADDRESS` instead.
 
 ### `just env`
 
@@ -365,7 +425,27 @@ snapshot:
     echo "Log: $LOG"
 ```
 
-`lib.sh` exposes: `env_load [--verbose]`, `env_network_name`, `env_show`, `run_logged <log> <cmd…>`, `strip_ansi <file>`.
+`lib.sh` exposes: `env_load [--verbose]`, `env_network_name`, `env_active_network` (the active network, or nothing when none is selected), `env_restore_network_on_exit` (for recipes that switch networks), `env_show`, `run_logged <log> <cmd…>`, `strip_ansi <file>`.
+
+**Send a transaction with the chain's gas flags** — `just resolve-gas-params` prints the flags a chain needs (for example `--legacy --gas-price …` on Chiliz), which both `cast send` and `forge script` accept. `just resolve-script-params` adds the forge-only `--slow` on zkSync on top. Both always answer for the active network (`just switch`), even when the shell still carries another network's `CHAIN_ID`.
+
+```just
+poke target:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source lib/just-foundry/lib.sh && env_load
+    cast send $(just resolve-gas-params) --rpc-url "$RPC_URL" --private-key "$DEPLOYER_KEY" {{ target }} "poke()"
+```
+
+---
+
+## Testing just-foundry
+
+```bash
+bash tests/run.sh
+```
+
+Runs the recipes against `tests/fixtures/project`, a small project with real broadcasts (see `tests/fixtures/README.md`), copied with this repo as its `lib/just-foundry`. Needs `just`, `jq` and Foundry (`forge`, `cast`, `anvil`). Tested with Foundry 1.3.5 and 1.9.0. No network access: verification goes to a stub `forge`, and `send-tx-batch` sends to a local anvil with a test key. When `node` is installed, `send-tx-batch` also runs through a node proxy in front of anvil that injects RPC faults (a JSON-RPC error, an HTTP 502, a non-JSON answer, a failing nonce read). When `anvil-zksync` and `forge-zksync` are installed (`just setup-zksync`), the send flow also runs on anvil-zksync (tested with foundry-zksync v0.1.10 and anvil-zksync 0.7.1). Each optional section prints a `SKIP` line when its tool is missing. The suite refuses to start a node on a port that is already in use (stop the leftover process), waits at most 30 seconds for any receipt, and prints a `SLOW` line for any test that took more than 15 seconds. The suite stops at once, naming what is missing, when one of the required tools isn't installed.
 
 ---
 
@@ -418,8 +498,10 @@ just gas-price           # current gas price on active network
 just nonce               # current deployer nonce
 just clean-nonce 27      # cancel a stuck tx by replacing it at nonce 27
 just clean-nonces 2 3 4  # cancel multiple stuck txs
-just refund              # sweep remaining balance to REFUND_ADDRESS
+just refund              # just fund 100% $REFUND_ADDRESS: sweep the balance to REFUND_ADDRESS
 ```
+
+`clean-nonce` and `refund` send with the chain's gas flags (`resolve-gas-params`); `refund` sets aside gas the way `just fund` does.
 
 ---
 
